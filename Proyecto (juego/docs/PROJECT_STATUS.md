@@ -2,7 +2,7 @@
 
 > **Repositorio:** `https://github.com/Juanfaidfull/GENESIS-REAL-GAME`
 > **Stack:** Three.js (`0.187.0`) + TypeScript + React 19 + Vite 8 + Tailwind CSS v4
-> **Estado actual de verificación:** `176/176` tests unitarios pasando (`npx tsx --test src/game/*.test.ts`), `npm run build` y `tsc --noEmit` sin errores.
+> **Estado actual de verificación:** `207/207` tests unitarios pasando (`npx tsx --test src/game/*.test.ts`), `npm run build` y `tsc --noEmit` sin errores.
 
 Este documento resume el estado técnico exacto del proyecto, todos los sistemas implementados y pulidos, el mapa completo de módulos, las invariantes críticas que no deben romperse y las instrucciones para que otra IA o desarrollador continúe el proyecto sin fricciones.
 
@@ -51,6 +51,20 @@ Este documento resume el estado técnico exacto del proyecto, todos los sistemas
 ### D. Ragdoll de Jugador, NPCs y Policía (`src/game/ragdoll.ts`, `src/game/police.ts`, `src/game/npc.ts`)
 - Impulsos diferenciados por atropello frontal (`hood scoop`) vs golpe lateral y onda expansiva.
 - Recuperación fluida de cámara al levantarse, rebotes contra muros/suelo y persecución policial inteligente que evita muros, supera rampas y embiste al jugador.
+
+### D2. IA Policial v2 "Inteligencia Lógica" (`src/game/policeSquad.ts`, `src/game/engine.ts`)
+- **LOS con coches como bloqueadores**: los oficiales ya no ametrallan a través de su propio patrullero; para disparar se asoman por la ESQUINA del coche (`peek` hacia el parachoques), sacan la cabeza, ven y disparan.
+- **Bajada inmediata al parquear**: el oficial se baja apenas el patrullero estaciona junto al sospechoso a pie (sin esperar a que el jugador mire lejos). Se cubren preferentemente detrás de SU propio patrullero (no se alejan de él).
+- **Persecución completa ida y vuelta (v2.1 — "no abandonan su patrullero")**:
+  - Remonte temprano: sospechoso a pie que se ALEJA (vector de velocidad) a > 16 m, a pie parado a > 24 m, fuera de alcance a > 34 m o huyendo en vehículo a > 15 m → el oficial suelta todo, corre a SU patrullero y se sube (corre hasta la puerta por lejos que esté el auto; ya no hay tope de 60 m ni rendición a media vuelta).
+  - Correa táctica: peleando a pie nunca se alejan más de ~18 m de su patrullero; coberturas ajenas (otros coches, cajas) solo se aceptan a ≤ 11 m de SU patrullero — jamás cruzan media pista a cubrirse detrás de cosas raras.
+  - `searching` ya no pisa la vuelta al patrullero: un oficial con auto que pierde de vista al sospechoso lejano vuelve al patrullero (el auto persigue); solo los policías SIN auto buscan a pie.
+  - El patrullero espera a su oficial a pie frenado (`holdAsCover` por oficial vivo): cuando el sospechoso arranca en auto, el coche ya NO sale solo dejando al oficial tirado; lo espera, se lo lleva y reanuda la caza.
+  - Histéresis (`remountGraceTimer` = 4.2 s tras bajarse) para que no bailen bajarse/subirse en bucle, y patrulla lateral acotada (cambio de lado cada ~3 m) en vez de derivar de lado hasta el infinito.
+- **Responden el fuego (no más 100% pasivos)**: bajo fuego dirigido del jugador se asoman igual y disparan (la puerta de peek exige `suppressedTimer < 1.05`); solo un impacto directo reciente (> 1.35) los vuelve a agachar de golpe. En retirada hacia el patrullero devuelven fuego al sospechoso a < 20 m.
+- **Huida del fuego**: coches ardiendo jamás sirven de cobertura; a < 7.5 m de un coche a punto de explotar los oficiales abandonan la cobertura y corren lejos; si su patrullero se enciende con ellos dentro, se bajan de emergencia. Mueren solo si el auto explota con ellos dentro.
+- **Oficiales dentro del patrullero**: intocables por balas (el casco absorbe), no duplican marcador en el minimapa y no cuentan para el cupo de oficiales a pie.
+- **Disparo durante el slide** (`updateCamera`): al deslizarse apuntando/disparando la mira no se inclina sola: la bala sale exactamente hacia la cruz.
 
 ### E. Cuerpo Completo 1P de 76 Huesos y Sistema de Vestidor (`src/character/`, `src/game/characterRig76.ts`, `src/game/wardrobe.ts`, `src/components/WardrobeModal.tsx`)
 - **Sistema completo de personaje y ropa (`src/character/`)**:

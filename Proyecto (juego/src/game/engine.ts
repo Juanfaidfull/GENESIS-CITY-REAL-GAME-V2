@@ -62,8 +62,10 @@ import {
   OFFICER_CAR_HIT_BLOOD_PARTICLES,
   OFFICER_EXPLOSION_BLOOD_PARTICLES,
   OFFICER_HIT_BLOOD_PARTICLES,
+  OFFICER_LETHAL_BLOOD_PARTICLES,
   OfficerHitZone,
   computeBloodPoolCluster,
+  computeFallPitchSign,
   computeGroundBloodPoolOpacity,
   computeGroundBloodPoolScale,
   computeOfficerHitDamage,
@@ -1836,7 +1838,7 @@ export class SandboxEngine {
       this.policeHeliUnits.length > 0 ||
       this.policeBoatUnit !== null;
     const policeOfficers = this.policeOfficerSlots
-      .filter((s) => s.state && s.state.behavior !== 'dead')
+      .filter((s) => s.state && s.state.behavior !== 'dead' && s.state.behavior !== 'in_car')
       .map((s) => ({
         x: s.state!.x,
         z: s.state!.z,
@@ -3059,7 +3061,8 @@ export class SandboxEngine {
 
     for (let i = 0; i < this.policeOfficerSlots.length; i++) {
       const st = this.policeOfficerSlots[i].state;
-      if (!st || st.behavior === 'dead') continue;
+      // Los que van dentro del patrullero no se pueden tocar: el casco del coche absorbe las balas
+      if (!st || st.behavior === 'dead' || st.behavior === 'in_car') continue;
 
       // Hitbox de cápsulas atadas a los huesos reales del rig (sigue la carrera, el agachado y los brazos).
       const officerRig = this.policeOfficerSlots[i].rig;
@@ -3236,11 +3239,26 @@ export class SandboxEngine {
       st.hp = Math.min(st.hp, 0);
     }
     if (st.hp <= 0 && st.behavior !== 'dead' && hitSlot) {
-      if (instantKill) {
-        this.finishOfficerKill(hitSlot);
-      } else if (hitSlot.deathDelay === undefined || hitSlot.deathDelay <= 0) {
-        hitSlot.deathDelay = 0.14 + Math.random() * 0.34;
-      }
+      // Muerte inmediata al llegar a 0 de vida: sin pausa de "leer la barra y decidir caer".
+      // El golpe letal se siente: micro-hitstop, sacudón de cámara, chorro de sangre y
+      // el cuerpo cae en la dirección en que viajaba la bala.
+      this.hitstopTimer = Math.max(this.hitstopTimer, 0.05);
+      this.trauma = Math.min(1, this.trauma + 0.28);
+      this.spawnImpactParticles(
+        hit.pointX,
+        hit.pointY,
+        hit.pointZ,
+        hit.normalX,
+        hit.normalY,
+        hit.normalZ,
+        OFFICER_LETHAL_BLOOD_PARTICLES.count,
+        OFFICER_LETHAL_BLOOD_PARTICLES.speed,
+        OFFICER_LETHAL_BLOOD_PARTICLES.color1,
+        OFFICER_LETHAL_BLOOD_PARTICLES.color2,
+        OFFICER_LETHAL_BLOOD_PARTICLES.size,
+        OFFICER_LETHAL_BLOOD_PARTICLES.gravityScale
+      );
+      this.finishOfficerKill(hitSlot, hit.dirX, hit.dirZ);
     } else {
       this.addHeat(2);
     }
@@ -3542,28 +3560,46 @@ export class SandboxEngine {
     return u.slotIdx;
   }
 
-  private dismountOfficersFromCar(unit: PoliceCarUnit, wantedLevel: number): void {
-    if (unit.dismountedOnce) return; // este auto ya soltó a su oficial: no vuelve a spawnear dentro
-    const targets = getSquadTargetsForLevel(wantedLevel);
-    const living = this.countLivingOfficers();
+  /** Oficiales a pie (los que van dentro del patrullero no cuentan para el cupo) */
+  private countFootOfficers(): number {
+    let n = 0;
+    for (const s of this.policeOfficerSlots) {
+      if (s.state && s.state.behavior !== 'dead' && s.state.behavior !== 'in_car') n += 1;
+    }
+    return n;
+  }
+
+  /** Punto de salida junto al casco: el costado más lejos del jugador, a lo largo de la carrocería */
+  private pickOfficerExitSpot(unit: PoliceCarUnit): { sx: number; sz: number } {
     const car = unit.car;
     const t = this.chaseTarget();
-
-    // Sin cupo: el auto se frena y queda como cobertura, sin oficial
-    if (living >= targets.maxFootOfficers) {
-      unit.dismountedOnce = true;
-      unit.dismounted = true;
-      unit.dismountCooldown = 9.0;
-      return;
-    }
-
     const rightX = Math.cos(car.yaw);
     const rightZ = -Math.sin(car.yaw);
     const backX = Math.sin(car.yaw);
     const backZ = Math.cos(car.yaw);
-    // Salida por el costado que queda lejos del jugador, para cubrirse enseguida
+    const halfW = car.bodyHalfW ?? CAR_HALF_W;
     const awayDot = rightX * (car.x - t.x) + rightZ * (car.z - t.z);
     const awaySide = awayDot >= 0 ? 1 : -1;
+    let best = { sx: car.x + rightX * (awaySide * (halfW + 0.92)), sz: car.z + rightZ * (awaySide * (halfW + 0.92)) };
+    let bestD = -1;
+    for (const longOff of [-0.55, 0.95, -1.5]) {
+      const sx = car.x + rightX * (awaySide * (halfW + 0.92)) + backX * longOff;
+      const sz = car.z + rightZ * (awaySide * (halfW + 0.92)) + backZ * longOff;
+      const d = Math.hypot(sx - t.x, sz - t.z);
+      if (d > bestD) {
+        bestD = d;
+        best = { sx, sz };
+      }
+    }
+    return best;
+  }
+
+  private dismountOfficersFromCar(unit: PoliceCarUnit, wantedLevel: number, emergency = false): void {
+    if (unit.dismountedOnce) return; // este auto ya soltó a su oficial: no vuelve a spawnear dentro
+    const targets = getSquadTargetsForLevel(wantedLevel);
+    const car = unit.car;
+    const t = this.chaseTarget();
+
     const carBox: CoverCarObstacle = {
       id: unit.id,
       x: car.x,
@@ -3574,22 +3610,51 @@ export class SandboxEngine {
       isPoliceCar: true,
     };
 
-    // Busca un punto de salida que no quede en la cara del jugador (sí puede verse, como antes)
-    let exit: { sx: number; sz: number } | null = null;
-    for (const side of [awaySide, -awaySide]) {
-      for (const longOff of [-0.55, 0.95, -1.5]) {
-        const sx = car.x + rightX * (side * (carBox.halfW + 0.92)) + backX * longOff;
-        const sz = car.z + rightZ * (side * (carBox.halfW + 0.92)) + backZ * longOff;
-        if (!this.isSpotInFace(sx, sz)) {
-          exit = { sx, sz };
-          break;
-        }
+    // 1) ¿Su oficial volvió a subirse y el auto llegó cerca del sospechoso?
+    //    Se baja ÉL MISMO (no se spawnea otro): siempre, sin importar el cupo.
+    const boardedSlot = this.policeOfficerSlots.find(
+      (s) => s.state && s.state.behavior === 'in_car' && s.state.carSlotIndex === unit.slotIdx
+    );
+    if (boardedSlot?.state && boardedSlot.rig) {
+      const ost = boardedSlot.state;
+      const exit = this.pickOfficerExitSpot(unit);
+      ost.behavior = 'advancing';
+      ost.stateTimer = 0.45;
+      // Gracia: recién bajado, no vuelve a subirse en el acto (evita bailar bajar/subir)
+      ost.remountGraceTimer = 4.2;
+      ost.x = exit.sx;
+      ost.z = exit.sz;
+      ost.vx = 0;
+      ost.vz = 0;
+      ost.hasCar = true;
+      ost.carX = car.x;
+      ost.carZ = car.z;
+      ost.carYaw = car.yaw;
+      if (emergency) {
+        ost.fleeTimer = 1.5;
+        ost.fleeFromX = car.x;
+        ost.fleeFromZ = car.z;
       }
-      if (exit) break;
+      resolveOfficerCarCollision(ost, [carBox], 0.52);
+      boardedSlot.rig.root.visible = true;
+      unit.dismountedOnce = true;
+      unit.dismounted = true;
+      unit.dismountCooldown = 9.0;
+      this.sound.playCarDoor(false);
+      return;
     }
-    // Si todos los puntos quedan en la cara del jugador, el auto espera y se intenta de nuevo en el siguiente cuadro
-    if (!exit) return;
 
+    // 2) Sin cupo a pie: el auto se frena y queda como cobertura, sin oficial
+    if (!emergency && this.countFootOfficers() >= targets.maxFootOfficers) {
+      unit.dismountedOnce = true;
+      unit.dismounted = true;
+      unit.dismountCooldown = 9.0;
+      return;
+    }
+
+    // 3) Spawn del oficial al costado del casco, mirando al sospechoso.
+    //    Se baja apenas el auto estaciona: YA NO espera a que el jugador mire lejos.
+    const exit = this.pickOfficerExitSpot(unit);
     unit.dismountedOnce = true;
     unit.dismounted = true;
     unit.dismountCooldown = 9.0;
@@ -3600,11 +3665,27 @@ export class SandboxEngine {
     );
     if (spawned?.state) {
       resolveOfficerCarCollision(spawned.state, [carBox], 0.52);
+      spawned.state.hasCar = true;
+      spawned.state.remountGraceTimer = 4.2;
+      spawned.state.carX = car.x;
+      spawned.state.carZ = car.z;
+      spawned.state.carYaw = car.yaw;
+      if (emergency) {
+        // Salta del auto incendiado y corre lejos del fuego
+        spawned.state.fleeTimer = 1.5;
+        spawned.state.fleeFromX = car.x;
+        spawned.state.fleeFromZ = car.z;
+      }
     }
     this.sound.playCarDoor(false);
   }
 
-  private killOfficer(slot: PoliceOfficerSlot | undefined, applyKillHeat: boolean): void {
+  private killOfficer(
+    slot: PoliceOfficerSlot | undefined,
+    applyKillHeat: boolean,
+    hitDirX?: number,
+    hitDirZ?: number
+  ): void {
     const st = slot?.state;
     if (!slot || !st || st.behavior === 'dead') return;
     this.flashIfPlayer();
@@ -3617,7 +3698,9 @@ export class SandboxEngine {
     st.behavior = 'dead';
     st.deadTimer = 0;
     st.aiming = false;
-    st.fallPitch = (Math.random() < 0.72 ? 1 : -1) * Math.PI * 0.48;
+    // Si murió dentro del patrullero (p. ej. le explotó encima), el cuerpo vuelve a verse
+    if (slot.rig) slot.rig.root.visible = true;
+    st.fallPitch = computeFallPitchSign(st.yaw, hitDirX, hitDirZ) * Math.PI * 0.48;
     st.fallRoll = (Math.random() - 0.5) * 0.55;
     st.expression = 'dead';
     if (shouldSpawnBloodPoolOnOfficerHit(true)) {
@@ -4049,8 +4132,8 @@ export class SandboxEngine {
     return null;
   }
 
-  private finishOfficerKill(slot: PoliceOfficerSlot): void {
-    this.killOfficer(slot, true);
+  private finishOfficerKill(slot: PoliceOfficerSlot, hitDirX?: number, hitDirZ?: number): void {
+    this.killOfficer(slot, true, hitDirX, hitDirZ);
     this.wantedEvadeTimer = 0;
     this.wantedEvading = false;
     this.emitHud();
@@ -4189,6 +4272,11 @@ export class SandboxEngine {
       const dist = Math.hypot(t.x - police.x, t.z - police.z);
 
       if (unit.damage.burning) {
+        // El patrullero prendió fuego ANTES de soltar a su oficial: ¡bajan de emergencia
+        // y corren lejos del auto que está por explotar, en vez de morir dentro!
+        if (wantedLevel > 0 && !unit.dismountedOnce) {
+          this.dismountOfficersFromCar(unit, wantedLevel, true);
+        }
         for (let s = 0; s < subSteps; s++) {
           const pInRiver = isPointInWater(police.x, police.z, 0.35);
           const res = stepCarPhysics(police, IDLE_CAR_INPUT, this.staticBoxes, subDt, {
@@ -4218,8 +4306,19 @@ export class SandboxEngine {
       const fwdDotToTarget =
         ((t.x - police.x) * -Math.sin(police.yaw) + (t.z - police.z) * -Math.cos(police.yaw)) /
         Math.max(0.1, dist);
-      // Si sus oficiales ya se bajaron, el auto se queda frenado donde lo dejaron (no sigue manejando solo)
-      const holdAsCover = !inCar && !this.inHeli && !this.inBoat && unit.dismounted;
+      // Si SU oficial sigue a pie (peleando o volviendo), el patrullero lo espera frenado:
+      // jamás arranca la persecución él solo dejándolo tirado lejos. Cuando el oficial se
+      // sube, el auto reanuda la caza. Solo persigue vacío si ya no queda ningún oficial
+      // vivo de este auto (y el sospechoso va en vehículo).
+      const hasFootOfficer = this.policeOfficerSlots.some(
+        (s) =>
+          s.state &&
+          s.state.behavior !== 'dead' &&
+          s.state.behavior !== 'in_car' &&
+          s.state.carSlotIndex === unit.slotIdx
+      );
+      const holdAsCover =
+        unit.dismounted && (hasFootOfficer || (!inCar && !this.inHeli && !this.inBoat));
       const parkBroadside = !inCar && !this.inHeli && !this.inBoat;
 
       for (let s = 0; s < subSteps; s++) {
@@ -4311,7 +4410,7 @@ export class SandboxEngine {
         // Fast cruiser can also knock living officers out of the way if accidentally hit at speed
         for (const oSlot of this.policeOfficerSlots) {
           const ost = oSlot.state;
-          if (!ost || ost.behavior === 'dead') continue;
+          if (!ost || ost.behavior === 'dead' || ost.behavior === 'in_car') continue;
           if (Math.abs(police.speed) > 6.5 && Math.hypot(ost.x - police.x, ost.z - police.z) < 2.15) {
             ost.hp -= 45;
             ost.painTimer = 0.5;
@@ -4557,7 +4656,17 @@ export class SandboxEngine {
             const spot = this.findHiddenPoliceSpawn(t.yaw + (Math.random() - 0.5) * 1.8, 25);
             if (spot) this.spawnFootOfficer(spot.x, spot.z, spot.yaw, wantedLevel, -1);
           } else {
-            const standbyCar = this.policeCarUnits.find((u) => !u.damage.burning && !u.dismountedOnce && u.dismountCooldown <= 0);
+            // Refuerzo desde un patrullero que aún no soltó oficial; si su oficial ya
+            // volvió a subirse, ese auto no cuenta (¡ya lleva gente!).
+            const standbyCar = this.policeCarUnits.find(
+              (u) =>
+                !u.damage.burning &&
+                !u.dismountedOnce &&
+                u.dismountCooldown <= 0 &&
+                !this.policeOfficerSlots.some(
+                  (s2) => s2.state && s2.state.behavior === 'in_car' && s2.state.carSlotIndex === u.slotIdx
+                )
+            );
             if (standbyCar) {
               standbyCar.dismounted = false;
               this.dismountOfficersFromCar(standbyCar, wantedLevel);
@@ -4581,6 +4690,8 @@ export class SandboxEngine {
           halfW: u.car.bodyHalfW ?? CAR_HALF_W,
           halfL: u.car.bodyHalfL ?? CAR_HALF_L,
           isPoliceCar: true,
+          burning: u.damage.burning,
+          slotIdx: u.slotIdx,
         });
       }
     }
@@ -4594,6 +4705,7 @@ export class SandboxEngine {
           halfW: slot.state.bodyHalfW ?? CAR_HALF_W,
           halfL: slot.state.bodyHalfL ?? CAR_HALF_L,
           isPoliceCar: false,
+          burning: slot.damage.burning,
         });
       }
     }
@@ -4655,10 +4767,75 @@ export class SandboxEngine {
         continue;
       }
 
+      // Oficial viajando DENTRO de su patrullero: sigue al auto, oculto e intocable
+      if (st.behavior === 'in_car') {
+        const cu = this.policeCarUnits.find((u) => u.slotIdx === st.carSlotIndex);
+        if (!cu || cu.damage.destroyed) {
+          // Perdió el auto (destruido/reciclado): queda a pie
+          st.behavior = 'advancing';
+          st.stateTimer = 0.3;
+          st.hasCar = false;
+          rig.root.visible = true;
+        } else if (cu.damage.burning) {
+          // ¡El patrullero arde con él dentro! Se baja de emergencia y huye del fuego
+          const sideX = Math.cos(cu.car.yaw) * 2.6;
+          const sideZ = -Math.sin(cu.car.yaw) * 2.6;
+          st.x = cu.car.x + sideX;
+          st.z = cu.car.z + sideZ;
+          st.y = cu.car.y;
+          st.behavior = 'advancing';
+          st.stateTimer = 0.3;
+          st.hasCar = false;
+          st.fleeTimer = 1.5;
+          st.fleeFromX = cu.car.x;
+          st.fleeFromZ = cu.car.z;
+          rig.root.visible = true;
+          this.sound.playCarDoor(false);
+        } else {
+          st.x = cu.car.x;
+          st.z = cu.car.z;
+          st.y = cu.car.y;
+          st.vx = 0;
+          st.vz = 0;
+          rig.root.visible = false;
+          continue;
+        }
+      }
+
+      // Sincroniza "mi patrullero": a dónde volver a subirse si el sospechoso huye lejos
+      st.hasCar = false;
+      if (st.carSlotIndex >= 0) {
+        const myUnit = this.policeCarUnits.find(
+          (u) => u.slotIdx === st.carSlotIndex && !u.damage.burning && !u.damage.destroyed
+        );
+        if (myUnit) {
+          st.hasCar = true;
+          st.carX = myUnit.car.x;
+          st.carZ = myUnit.car.z;
+          st.carYaw = myUnit.car.yaw;
+        }
+      }
+
+      // Coches ardiendo cerca (a punto de explotar): huyen aunque estén cubiertos tras ellos
+      for (const cc of coverCars) {
+        if (!cc.burning) continue;
+        const dBurn = Math.hypot(st.x - cc.x, st.z - cc.z);
+        if (dBurn < 7.5) {
+          st.fleeTimer = 1.45;
+          st.fleeFromX = cc.x;
+          st.fleeFromZ = cc.z;
+          if (st.coverId === cc.id) {
+            st.coverId = null;
+            st.behavior = 'advancing';
+            st.stateTimer = 0.25;
+          }
+        }
+      }
+
       const dOfficer = Math.hypot(t.x - st.x, t.z - st.z);
       const officerSpotted =
         dOfficer < 46 &&
-        hasPoliceLineOfSight(st.x, st.y + 1.45, st.z, t.x, targetY + 1.1, t.z, this.staticBoxes);
+        hasPoliceLineOfSight(st.x, st.y + 1.45, st.z, t.x, targetY + 1.1, t.z, this.staticBoxes, coverCars);
       if (officerSpotted) anyOfficerSpotted = true;
 
       const stepRes = stepPoliceOfficerAI(
@@ -4673,8 +4850,37 @@ export class SandboxEngine {
         coverCars,
         this.staticBoxes,
         activeStates,
-        dt
+        dt,
+        Math.random,
+        inCar || this.inHeli || this.inBoat,
+        tvx,
+        tvz
       );
+
+      // Llegó a la puerta de su patrullero: se sube y el auto reanuda la persecución
+      if (st.boardCarRequest) {
+        st.boardCarRequest = false;
+        const bu = this.policeCarUnits.find((u) => u.slotIdx === st.carSlotIndex);
+        const alreadyBoarded = this.policeOfficerSlots.some(
+          (s2) =>
+            s2.state &&
+            s2.state !== st &&
+            s2.state.behavior === 'in_car' &&
+            s2.state.carSlotIndex === st.carSlotIndex
+        );
+        if (bu && !bu.damage.burning && !bu.damage.destroyed && !alreadyBoarded) {
+          bu.dismounted = false;
+          bu.dismountedOnce = false;
+          rig.root.visible = false;
+          this.sound.playCarDoor(true);
+        } else {
+          // El auto ya no está (o ya lleva a otro): se queda a pie
+          st.hasCar = false;
+          st.behavior = 'advancing';
+          st.stateTimer = 0.4;
+          rig.root.visible = true;
+        }
+      }
 
       // Update 76-bone skeletal pose + tactical weapon + crouch + facial expression
       rig.update({
@@ -8459,8 +8665,13 @@ export class SandboxEngine {
       this.player.z - Math.sin(swayYaw) * ladderSwayX
     );
     this.camera.rotation.order = 'YXZ';
+    // Mientras deslizas CON el arma en la mano apuntando o disparando, la vista NO se inclina sola:
+    // la mira se queda exactamente donde la apuntas y la bala sale justo hacia ahí.
+    // El quirófano cinematográfico del slide (inclinación -0.2 rad) solo aplica sin apuntar.
+    const slideCombat = this.lastIsAiming || this.mouseDown || this.touchHeld.has('attack');
+    const slidePitchDip = slideCombat ? 0 : this.slideBlend * 0.2;
     this.camera.rotation.set(
-      this.player.pitch + climbPitch + mantlePitch + climbEffortPitch + swimBobPitch - this.slideBlend * 0.2 + this.recoilKick * (1 - 0.65 * this.slideBlend) * (this.lastIsAiming ? 0.055 : 0.1),
+      this.player.pitch + climbPitch + mantlePitch + climbEffortPitch + swimBobPitch - slidePitchDip + this.recoilKick * (1 - 0.65 * this.slideBlend) * (this.lastIsAiming ? 0.055 : 0.1),
       this.player.yaw,
       climbRoll + mantleRoll + swimBobRoll + this.slideBlend * 0.1 + (ladderMoving ? Math.sin(ladderAng) * 0.024 : 0)
     );

@@ -205,6 +205,8 @@ export type OfficerBehaviorState =
   | 'peeking'
   | 'reloading'
   | 'searching'
+  | 'returning_to_car'
+  | 'in_car'
   | 'dead';
 
 export interface CoverCarObstacle {
@@ -215,6 +217,10 @@ export interface CoverCarObstacle {
   halfW: number;
   halfL: number;
   isPoliceCar: boolean;
+  /** Auto incendiándose (a punto de explotar): jamás sirve como cobertura y hay que alejarse */
+  burning?: boolean;
+  /** Índice del patrullero dueño (slot del PoliceCarUnit); coincide con officer.carSlotIndex */
+  slotIdx?: number;
 }
 
 export interface PoliceOfficerState {
@@ -262,6 +268,19 @@ export interface PoliceOfficerState {
   uniformTier: PoliceUniformTier;
   config: CharacterConfig;
   carSlotIndex: number;
+  /** Su patrullero sigue operativo: posición (y yaw) a la que volver para subir y perseguir */
+  hasCar: boolean;
+  carX: number;
+  carZ: number;
+  carYaw: number;
+  /** La IA lo pidió: el motor lo sube al patrullero y el auto vuelve a perseguir */
+  boardCarRequest: boolean;
+  /** Gracia tras bajarse del patrullero: evita el baile bajar/subir cuando el sospechoso se mueve */
+  remountGraceTimer: number;
+  /** Huyendo de un auto incendiado: corre lejos de fleeFrom mientras dure */
+  fleeTimer: number;
+  fleeFromX: number;
+  fleeFromZ: number;
 }
 
 export interface OfficerStepResult {
@@ -344,11 +363,36 @@ export function createPoliceOfficer(
     uniformTier: tier,
     config,
     carSlotIndex,
+    hasCar: false,
+    carX: x,
+    carZ: z,
+    carYaw: yaw,
+    boardCarRequest: false,
+    remountGraceTimer: 0,
+    fleeTimer: 0,
+    fleeFromX: 0,
+    fleeFromZ: 0,
   };
 }
 
 /** Profundidad (m) hasta la que un policía a pie puede vadear. Más hondo que esto no entra. */
 const OFFICER_MAX_WADE_DEPTH = 1.2;
+
+// ===================== Persecución ida-y-vuelta =====================
+// El sospechoso (a pie) más lejos que esto: el oficial deja de seguirlo a pie,
+// vuelve a SU patrullero, se sube y la persecución sigue en auto.
+export const REMOUNT_ON_FOOT_DIST = 24;
+// Sospechoso a pie RETROCEDIENDO (alejándose) más lejos que esto: remonta ya (persigue en auto).
+export const REMOUNT_ESCAPING_ON_FOOT_DIST = 16;
+// Sospechoso en vehículo más lejos que esto (y en movimiento): vuelve al patrullero.
+export const REMOUNT_IN_VEHICLE_DIST = 15;
+// Fuera del alcance práctico de sus armas: vuelve al patrullero y persigue en auto.
+export const REMOUNT_OUT_OF_RANGE = 34;
+// Peleando a pie: si se aleja MÁS que esto de SU patrullero, vuelve a él (correa táctica).
+export const FOOT_LEASH_FROM_OWN_CAR = 18;
+// Cobertura ajena (otros coches / cajas): solo se acepta a menos de esto de SU patrullero.
+// Nunca más cruzan media pista para esconderse detrás de cualquier cosa rara.
+export const COVER_LEASH_FROM_OWN_CAR = 11;
 
 /** Agua honda: los policías a pie no entran; se quedan en la orilla y la persecución sigue en lancha. */
 function isDeepWaterForOfficer(x: number, z: number): boolean {
@@ -474,10 +518,19 @@ export function findBestCoverSpot(
     return false;
   };
 
-  // 1) Prioritize cars (especially police vehicles!) as primary tactical cover
+  // 1) Prioritize cars (especially THEIR OWN cruiser!) as primary tactical cover
   for (const car of carObstacles) {
+    // Un auto incendiándose (a punto de explotar) NO es cobertura: hay que alejarse de él
+    if (car.burning) continue;
     const distCarToPlayer = Math.hypot(car.x - playerX, car.z - playerZ);
     if (distCarToPlayer < 7.2 || distCarToPlayer > 44) continue;
+
+    // Correa táctica: con patrullero propio solo usan coberturas ajenas CERCANAS a SU
+    // patrullero. Jamás se alejan corriendo a cubrirse detrás de cualquier coche tirado por ahí.
+    const isOwnCruiser = car.slotIdx !== undefined && car.slotIdx === officer.carSlotIndex;
+    if (officer.hasCar && !isOwnCruiser) {
+      if (Math.hypot(car.x - officer.carX, car.z - officer.carZ) > COVER_LEASH_FROM_OWN_CAR) continue;
+    }
 
     // Direction from player -> car (away side gives protection from player gunfire)
     const awayLen = distCarToPlayer || 1;
@@ -505,15 +558,27 @@ export function findBestCoverSpot(
     const distToOfficer = Math.hypot(wx - officer.x, wz - officer.z);
     const idealCombatDistPenalty = Math.abs(Math.hypot(wx - playerX, wz - playerZ) - 15) * 0.65;
     const policeBonus = car.isPoliceCar ? -6.5 : 0;
+    // Su PROPIO patrullero es su hogar táctico: se quedan pegados a él y no se alejan
+    // a cubrirse detrás de cualquier cosa rara que haya por ahí.
+    const ownCarBonus = car.slotIdx !== undefined && car.slotIdx === officer.carSlotIndex ? -9.5 : 0;
     const sameCoverBonus = officer.coverId === car.id ? -3.0 : 0;
-    const score = distToOfficer + idealCombatDistPenalty + policeBonus + sameCoverBonus;
+    const score = distToOfficer + idealCombatDistPenalty + policeBonus + ownCarBonus + sameCoverBonus;
 
     if (score < bestScore) {
       bestScore = score;
-      // Lateral peek vector perpendicular to player-officer line
-      const px = -az * officer.strafeSign * 0.62;
-      const pz = ax * officer.strafeSign * 0.62;
-      best = { x: wx, z: wz, coverId: car.id, peekOffsetX: px, peekOffsetZ: pz };
+      // Peek hacia la ESQUINA del coche: asoman la cabeza por la esquina del parachoques
+      // para verte y dispararte, en vez de ametrallar a través del casco.
+      const cornerLx = Math.sign(sideOffset.lx || officer.strafeSign) * (car.halfW + 0.55);
+      const cornerLz = Math.sign(sideOffset.lz || officer.strafeSign) * (car.halfL + 0.62);
+      const cornerWx = car.x + cornerLx * cy + cornerLz * sy;
+      const cornerWz = car.z - cornerLx * sy + cornerLz * cy;
+      best = {
+        x: wx,
+        z: wz,
+        coverId: car.id,
+        peekOffsetX: cornerWx - wx,
+        peekOffsetZ: cornerWz - wz,
+      };
     }
   }
 
@@ -524,6 +589,9 @@ export function findBestCoverSpot(
     const bz = (box.minZ + box.maxZ) * 0.5;
     const distBoxToPlayer = Math.hypot(bx - playerX, bz - playerZ);
     if (distBoxToPlayer < 8.5 || distBoxToPlayer > 36) continue;
+
+    // Correa táctica: con patrullero propio, ni muros ni cajas lejos de SU patrullero
+    if (officer.hasCar && Math.hypot(bx - officer.carX, bz - officer.carZ) > COVER_LEASH_FROM_OWN_CAR) continue;
 
     const ax = (bx - playerX) / (distBoxToPlayer || 1);
     const az = (bz - playerZ) / (distBoxToPlayer || 1);
@@ -568,6 +636,58 @@ export function findBestCoverSpot(
   return best;
 }
 
+/**
+ * 2D segment vs oriented car box (OBB): true si el segmento XZ cruza el casco del coche.
+ * Con esto la vista/los disparos de la policía quedan bloqueados por su propio patrullero:
+ * ya no ametrallan "a través" del auto, tienen que asomarse por la esquina para disparar.
+ */
+function segmentHitsCarOBB(
+  x0: number,
+  z0: number,
+  x1: number,
+  z1: number,
+  car: CoverCarObstacle,
+): boolean {
+  const cy = Math.cos(car.yaw);
+  const sy = Math.sin(car.yaw);
+  const rx0 = x0 - car.x;
+  const rz0 = z0 - car.z;
+  const rx1 = x1 - car.x;
+  const rz1 = z1 - car.z;
+  // Punto (rx, rz) al marco local del coche (misma convención que el resto del archivo)
+  const lx0 = rx0 * cy - rz0 * sy;
+  const lz0 = rx0 * sy + rz0 * cy;
+  const lx1 = rx1 * cy - rz1 * sy;
+  const lz1 = rx1 * sy + rz1 * cy;
+  const dx = lx1 - lx0;
+  const dz = lz1 - lz0;
+  let tmin = 0;
+  let tmax = 1;
+  // Slab X local
+  if (Math.abs(dx) < 1e-9) {
+    if (Math.abs(lx0) > car.halfW) return false;
+  } else {
+    let t1 = (-car.halfW - lx0) / dx;
+    let t2 = (car.halfW - lx0) / dx;
+    if (t1 > t2) [t1, t2] = [t2, t1];
+    tmin = Math.max(tmin, t1);
+    tmax = Math.min(tmax, t2);
+    if (tmin > tmax) return false;
+  }
+  // Slab Z local
+  if (Math.abs(dz) < 1e-9) {
+    if (Math.abs(lz0) > car.halfL) return false;
+  } else {
+    let t1 = (-car.halfL - lz0) / dz;
+    let t2 = (car.halfL - lz0) / dz;
+    if (t1 > t2) [t1, t2] = [t2, t1];
+    tmin = Math.max(tmin, t1);
+    tmax = Math.min(tmax, t2);
+    if (tmin > tmax) return false;
+  }
+  return true;
+}
+
 export function hasPoliceLineOfSight(
   fromX: number,
   fromY: number,
@@ -576,6 +696,7 @@ export function hasPoliceLineOfSight(
   toY: number,
   toZ: number,
   boxes: ReadonlyArray<StaticBox>,
+  carObstacles: ReadonlyArray<CoverCarObstacle> = [],
 ): boolean {
   const dx = toX - fromX;
   const dy = toY - fromY;
@@ -603,6 +724,10 @@ export function hasPoliceLineOfSight(
       dist - 0.35,
     );
     if (hit) return false;
+  }
+  // Los coches también tapan la línea de visión: sin "disparos mágicos a través del auto".
+  for (const car of carObstacles) {
+    if (segmentHitsCarOBB(fromX, fromZ, toX, toZ, car)) return false;
   }
   return true;
 }
@@ -670,6 +795,9 @@ export function stepPoliceOfficerAI(
   otherOfficers: ReadonlyArray<PoliceOfficerState>,
   dt: number,
   randFn: () => number = Math.random,
+  playerInVehicle: boolean = false,
+  playerVx: number = 0,
+  playerVz: number = 0,
 ): OfficerStepResult {
   const noShot: OfficerStepResult = {
     firedShot: false,
@@ -692,10 +820,21 @@ export function stepPoliceOfficerAI(
     return noShot;
   }
 
+  // Viajando dentro de su patrullero: el motor lo posiciona y oculta; no actúa.
+  if (officer.behavior === 'in_car') {
+    officer.vx = 0;
+    officer.vz = 0;
+    officer.speedRatio = 0;
+    officer.aiming = false;
+    officer.boardCarRequest = false;
+    return noShot;
+  }
+
   officer.hitFlash = Math.max(0, officer.hitFlash - dt);
   officer.suppressedTimer = Math.max(0, officer.suppressedTimer - dt);
   officer.painTimer = Math.max(0, officer.painTimer - dt);
   officer.fireCooldown = Math.max(0, officer.fireCooldown - dt);
+  officer.remountGraceTimer = Math.max(0, officer.remountGraceTimer - dt);
   officer.recoilKick = Math.max(0, officer.recoilKick - dt * 6.5);
   officer.stateTimer -= dt;
 
@@ -713,7 +852,46 @@ export function stepPoliceOfficerAI(
       targetY + 1.1,
       targetZ,
       boxes,
+      carObstacles,
     );
+
+  // Inteligencia de persecución ida-y-vuelta: los oficiales NO persiguen a pie sin fin.
+  // Si el sospechoso se aleja caminando, huye en vehículo o simplemente se sale del alcance
+  // de sus armas, sueltan la cobertura, corren a SU patrullero, se suben y el auto reanuda
+  // la caza. Se vuelven a bajar cuando llegan cerca con el jugador a pie.
+  if (officer.hasCar) {
+    const distToCar = Math.hypot(officer.carX - officer.x, officer.carZ - officer.z);
+    const outOfRange = distToPlayer > REMOUNT_OUT_OF_RANGE;
+    const playerOnFootFar = !playerInVehicle && distToPlayer > REMOUNT_ON_FOOT_DIST;
+    // Se está ALEJANDO a pie (retrocede caminando o sale corriendo): no lo siguen a pie
+    // por media ciudad; vuelven al patrullero y la persecución sigue en auto.
+    const playerEscapingOnFoot =
+      !playerInVehicle &&
+      officer.remountGraceTimer <= 0 &&
+      targetSpeed > 1.6 &&
+      distToPlayer > REMOUNT_ESCAPING_ON_FOOT_DIST &&
+      toPlayerX * playerVx + toPlayerZ * playerVz > 0; // se está alejando de mí
+    const playerVehicleLeaving =
+      playerInVehicle &&
+      officer.remountGraceTimer <= 0 &&
+      distToPlayer > REMOUNT_IN_VEHICLE_DIST &&
+      targetSpeed > 3.5;
+    // Correa: peleando a pie demasiado lejos de SU patrullero (el auto es su hogar táctico)
+    const strayedFromOwnCar =
+      distToCar > FOOT_LEASH_FROM_OWN_CAR && distToPlayer > 8 && officer.remountGraceTimer <= 0;
+    if (
+      (outOfRange || playerOnFootFar || playerEscapingOnFoot || playerVehicleLeaving || strayedFromOwnCar) &&
+      officer.fleeTimer <= 0 &&
+      officer.behavior !== 'reloading' &&
+      officer.behavior !== 'returning_to_car'
+    ) {
+      officer.behavior = 'returning_to_car';
+      officer.coverId = null;
+      officer.aiming = false;
+      // Corre hasta la puerta por lejos que esté el patrullero: nunca se rinde a media vuelta
+      officer.stateTimer = Math.max(4, distToCar / 3.6 + 2.5);
+    }
+  }
 
   // Reload handling
   if (officer.behavior === 'reloading') {
@@ -725,7 +903,9 @@ export function stepPoliceOfficerAI(
       officer.behavior = officer.coverId ? 'in_cover' : 'advancing';
       officer.stateTimer = 0.65 + randFn() * 0.55;
     }
-  } else if (!playerSpotted && distToPlayer > 36) {
+  } else if (!playerSpotted && distToPlayer > 36 && !officer.hasCar) {
+    // Sin patrullero propio (policía de a pie): busca al sospechoso andando.
+    // CON patrullero: jamás se va a buscarlo a pie por ahí; vuelve al auto y el auto persigue.
     officer.behavior = 'searching';
   } else if (officer.behavior === 'searching' && (playerSpotted || distToPlayer < 32)) {
     officer.behavior = 'advancing';
@@ -737,7 +917,70 @@ export function stepPoliceOfficerAI(
   let desiredMoveZ = 0;
   let moveSpeed = 3.2;
 
-  if (officer.behavior === 'searching') {
+  if (officer.fleeTimer > 0) {
+    // ¡Su cobertura (o el auto a su lado) está ardiendo y a punto de explotar!
+    // Corren lejos del fuego a todo lo que dan; luego la IA normal busca otra cobertura.
+    officer.fleeTimer -= dt;
+    officer.aiming = false;
+    officer.targetCrouch = 0.06;
+    officer.coverId = null;
+    if (officer.behavior !== 'advancing' && officer.behavior !== 'searching') {
+      officer.behavior = 'advancing';
+      officer.stateTimer = 0.3;
+    }
+    const fleeX = officer.x - officer.fleeFromX;
+    const fleeZ = officer.z - officer.fleeFromZ;
+    const fleeD = Math.hypot(fleeX, fleeZ) || 1;
+    desiredMoveX = fleeX / fleeD;
+    desiredMoveZ = fleeZ / fleeD;
+    moveSpeed = 4.55;
+  } else if (officer.behavior === 'returning_to_car') {
+    // Correr de vuelta a SU patrullero para subirse y seguir la persecución.
+    // Si el sospechoso le pega encima mientras corre, le devuelve el fuego en retirada.
+    officer.targetCrouch = 0.05;
+    officer.aiming = distToPlayer < 20;
+    if (hasLOS && distToPlayer <= 18 && officer.ammo > 0 && officer.fireCooldown <= 0 && officer.burstRemaining <= 0) {
+      officer.burstRemaining = 2;
+    }
+    if (!officer.hasCar || officer.stateTimer <= 0) {
+      officer.behavior = 'advancing';
+      officer.stateTimer = 0.4;
+    } else {
+      const cy = Math.cos(officer.carYaw);
+      const sy = Math.sin(officer.carYaw);
+      // Puerta del conductor (lateral derecho del casco)
+      const doorX = officer.carX + 1.62 * cy + 0.45 * sy;
+      const doorZ = officer.carZ - 1.62 * sy + 0.45 * cy;
+      const ddx = doorX - officer.x;
+      const ddz = doorZ - officer.z;
+      const dd = Math.hypot(ddx, ddz);
+      if (dd < 1.35) {
+        officer.boardCarRequest = true;
+        officer.behavior = 'in_car';
+        officer.vx = 0;
+        officer.vz = 0;
+      } else {
+        let dirX = ddx / dd;
+        let dirZ = ddz / dd;
+        // Esquivar el casco del propio coche tangencialmente al llegar
+        const aheadX = officer.x + dirX * 1.55;
+        const aheadZ = officer.z + dirZ * 1.55;
+        if (isPointBlockedForOfficer(aheadX, aheadZ, boxes, carObstacles)) {
+          const perpX = -dirZ * officer.strafeSign;
+          const perpZ = dirX * officer.strafeSign;
+          const sign = isPointBlockedForOfficer(officer.x + perpX * 1.4, officer.z + perpZ * 1.4, boxes, carObstacles) ? -1 : 1;
+          dirX = dirX * 0.35 + perpX * sign * 0.94;
+          dirZ = dirZ * 0.35 + perpZ * sign * 0.94;
+          const n = Math.hypot(dirX, dirZ) || 1;
+          dirX /= n;
+          dirZ /= n;
+        }
+        desiredMoveX = dirX;
+        desiredMoveZ = dirZ;
+        moveSpeed = 4.55;
+      }
+    }
+  } else if (officer.behavior === 'searching') {
     officer.targetCrouch = 0.12;
     officer.aiming = true;
     const sx = searchX - officer.x;
@@ -785,8 +1028,11 @@ export function stepPoliceOfficerAI(
         // Way too close -> briskly reposition diagonally back while aiming
         const rx = -toPlayerX / (distToPlayer || 1);
         const rz = -toPlayerZ / (distToPlayer || 1);
-        const px = -rz * officer.strafeSign * 0.48;
-        const pz = rx * officer.strafeSign * 0.48;
+        // Lado alternante (acotado cada ~3 m caminados): ya no deriva en diagonal hasta el infinito
+        const sideSign =
+          (Math.floor(officer.walkDist / 3) % 2 === 0 ? 1 : -1) * officer.strafeSign;
+        const px = -rz * sideSign * 0.48;
+        const pz = rx * sideSign * 0.48;
         const rLen = Math.hypot(rx + px, rz + pz) || 1;
         desiredMoveX = (rx + px) / rLen;
         desiredMoveZ = (rz + pz) / rLen;
@@ -805,9 +1051,13 @@ export function stepPoliceOfficerAI(
         // Medium standoff: alternate between crisp lateral patrol & low tactical kneeling bursts
         const px = -toPlayerZ / (distToPlayer || 1);
         const pz = toPlayerX / (distToPlayer || 1);
+        // Patrulla lateral ACOTADA: cambia de lado cada ~3 m caminados. Ya no deriva
+        // de lado hasta el infinito mientras el sospechoso se aleja.
+        const patrolSign =
+          (Math.floor(officer.walkDist / 3) % 2 === 0 ? 1 : -1) * officer.strafeSign;
         const shouldKneelFire = hasLOS && (officer.suppressedTimer > 0 || officer.burstRemaining > 0);
-        desiredMoveX = shouldKneelFire ? 0 : px * officer.strafeSign;
-        desiredMoveZ = shouldKneelFire ? 0 : pz * officer.strafeSign;
+        desiredMoveX = shouldKneelFire ? 0 : px * patrolSign;
+        desiredMoveZ = shouldKneelFire ? 0 : pz * patrolSign;
         moveSpeed = shouldKneelFire ? 0 : 2.85;
         officer.targetCrouch = officer.suppressedTimer > 0 ? 1.0 : shouldKneelFire ? 0.78 : 0.15;
         if (hasLOS && officer.ammo > 0 && officer.fireCooldown <= 0 && officer.burstRemaining <= 0) {
@@ -878,15 +1128,18 @@ export function stepPoliceOfficerAI(
         wall.minX - 0.3, wall.minY, wall.minZ - 0.3, wall.maxX + 0.3, wall.maxY, wall.maxZ + 0.3, d);
     }
 
-    if (distToPlayer < 6.5 || flanked) {
+    if (distToPlayer < 6.5 || flanked || distToPlayer > 26) {
+      // Flanqueado, arrinconado… o el sospechoso se está ALEJANDO: dejan de cubrirse
+      // y salen a enfrentarlo en vez de quedarse escondidos mirando.
       officer.coverId = null;
       officer.behavior = 'advancing';
       officer.stateTimer = 0.2;
     } else if (officer.ammo <= 0) {
       officer.behavior = 'reloading';
       officer.reloadTimer = officer.reloadDuration;
-    } else if (officer.stateTimer <= 0 && officer.suppressedTimer <= 0.15) {
-      // Peek out slightly to fire burst
+    } else if (officer.stateTimer <= 0 && officer.suppressedTimer < 1.05) {
+      // Peek out slightly to fire burst. Bajo fuego dirigido pueden asomarse igual
+      // (responden el fuego); solo un impacto directo reciente los mantiene agachados.
       officer.behavior = 'peeking';
       officer.burstRemaining =
         officer.weapon === 'smg'
@@ -896,7 +1149,9 @@ export function stepPoliceOfficerAI(
           : officer.weapon === 'shotgun'
           ? 1
           : 2 + Math.floor(randFn() * 2);
-      officer.stateTimer = 1.35 + randFn() * 0.65;
+      // El peek ahora camina hasta la ESQUINA del coche: el timer cubre también el viaje.
+      const peekTravel = Math.hypot(officer.peekOffsetX, officer.peekOffsetZ);
+      officer.stateTimer = 1.15 + randFn() * 0.55 + peekTravel / 2.1;
     }
   } else if (officer.behavior === 'peeking') {
     // Keep low tactical kneeling peek (0.58) so officer shoots while staying crouched low ("planchado")
@@ -916,8 +1171,13 @@ export function stepPoliceOfficerAI(
     if (officer.ammo <= 0) {
       officer.behavior = 'reloading';
       officer.reloadTimer = officer.reloadDuration;
-    } else if (officer.stateTimer <= 0 || officer.suppressedTimer > 0.55 || (officer.burstRemaining <= 0 && officer.fireCooldown > 0.15)) {
+    } else if (
+      officer.stateTimer <= 0 ||
+      officer.suppressedTimer > 1.35 ||
+      (officer.burstRemaining <= 0 && officer.fireCooldown > 0.15)
+    ) {
       // Duck back into full cover ("Cubrirse y disparar. Cubrirse y disparar.")
+      // Solo un impacto directo reciente (> 1.35) los obliga a agacharse de golpe.
       officer.behavior = officer.coverId ? 'in_cover' : 'advancing';
       officer.stateTimer = 1.05 + randFn() * 0.95;
       officer.targetCrouch = 1.0;
@@ -1016,7 +1276,10 @@ export function stepPoliceOfficerAI(
 
   // Firing logic (only when exposed/peeking or standoff with clear LOS, NEVER through full crouch cover!)
   const canShootPose =
-    (officer.behavior === 'peeking' || officer.behavior === 'advancing') &&
+    (officer.behavior === 'peeking' ||
+      officer.behavior === 'advancing' ||
+      (officer.behavior === 'returning_to_car' && distToPlayer < 20)) &&
+    officer.fleeTimer <= 0 &&
     officer.crouch < 0.92 &&
     officer.ammo > 0;
 

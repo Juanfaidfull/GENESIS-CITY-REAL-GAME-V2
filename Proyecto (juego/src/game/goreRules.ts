@@ -50,6 +50,16 @@ export const OFFICER_HIT_BLOOD_PARTICLES = {
   color2: 0x450608,
 } as const;
 
+/** Golpe letal: chorro de sangre más visible para que la muerte "se sienta" al instante. */
+export const OFFICER_LETHAL_BLOOD_PARTICLES = {
+  count: 6,
+  speed: 3.4,
+  size: 0.034,
+  gravityScale: 0.95,
+  color1: 0x6b0b10,
+  color2: 0x450608,
+} as const;
+
 export const OFFICER_EXPLOSION_BLOOD_PARTICLES = {
   count: 2,
   speed: 2.7,
@@ -80,6 +90,29 @@ export function shouldSpawnBloodPoolOnOfficerHit(isLethal: boolean): boolean {
 
 export function isInstantKillZone(zone: OfficerHitZone): boolean {
   return zone === 'head';
+}
+
+/**
+ * Signo del pitch de caída según de dónde vino la bala:
+ * - Bala de frente (dot < -0.15): cae de espaldas (supino, fallPitch < 0).
+ * - Bala por detrás (dot > 0.15): cae boca abajo (prono, fallPitch > 0).
+ * - Sin dirección conocida: reparto aleatorio como antes.
+ */
+export function computeFallPitchSign(
+  officerYaw: number,
+  hitDirX?: number,
+  hitDirZ?: number
+): 1 | -1 {
+  const randomSign: 1 | -1 = Math.random() < 0.72 ? 1 : -1;
+  if (hitDirX === undefined || hitDirZ === undefined) return randomSign;
+  const hz = Math.hypot(hitDirX, hitDirZ);
+  if (hz < 1e-4) return randomSign;
+  const fwdX = -Math.sin(officerYaw);
+  const fwdZ = -Math.cos(officerYaw);
+  const dot = (fwdX * hitDirX + fwdZ * hitDirZ) / hz;
+  if (dot > 0.15) return 1;
+  if (dot < -0.15) return -1;
+  return randomSign;
 }
 
 /**
@@ -187,7 +220,7 @@ export function computeGroundBloodPoolOpacity(lifeSec: number, delaySec = 0): nu
   return GROUND_BLOOD_POOL_MAX_OPACITY;
 }
 
-export const DEAD_FALL_ANIM_SEC = 1.6;
+export const DEAD_FALL_ANIM_SEC = 0.9;
 export const WRECK_FIRE_EMIT_MAX_SEC = 10.0;
 export const WRECK_SMOKE_EMIT_MAX_SEC = 16.0;
 export const MAX_MOBILE_POLICE_OFFICERS = 6;

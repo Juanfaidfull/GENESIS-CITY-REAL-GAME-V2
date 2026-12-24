@@ -260,3 +260,78 @@ Limitaciones conocidas:
   - Nuevo `spawnPlayerShotTracer`: el trazo sale de la boca del arma (punto fijo de la cámara) y termina en el impacto más cercano del rayo de la mira (estático, suelo, props, policía, coche, helicóptero o barco). Si no hay impacto, llega al alcance del arma.
 - Sin cambios en la física, en la hitbox de policías ni en el daño.
 - Pendiente: afinar la fuerza del retroceso al disparar en automático (`recoilKick` en `engine.ts`), porque el rayo ahora sigue a la cámara y el auto-disparo sube la mira más rápido.
+
+## Parte 22: muerte instantánea de policías (feedback de disparo)
+- **Causa**: la muerte del oficial se decidió con demoras acumuladas (`deathDelay` de hasta ~350 ms para el ragdoll, cola de "muerte diferida") y no había hit-stop ni feedback al acertar.
+- **Solución** (`src/game/engine.ts`, `src/game/policeSquad.ts`): al llegar el hp a 0 la muerte se aplica en el mismo frame; `deathDelay` queda en 0. Muerte = misma pose de caída, arma soltada, charco, estrellas.
+- Detalle completo en el historial del proyecto (paso 3 del usuario).
+
+## Parte 23: IA de policías v2 — "inteligencia lógica" + disparo en slide
+- **Disparo durante el slide** (`src/game/engine.ts`, `updateCamera`): mientras deslizas apuntando o disparando, la cámara ya no se inclina sola (-0.2 rad) — la mira se queda clavada donde la apuntas y la bala sale exacto hacia la mira. Sin arma en mano (o sin apuntar) el quiebro cinematográfico del slide se mantiene.
+- **Ya no disparan a través de su propio coche** (`policeSquad.ts`): `hasPoliceLineOfSight` ahora también bloquea la visión con los cascos de los coches (test 2D segmento vs OBB). Para poder disparar tienen que asomarse.
+- **Asoman por la esquina** (`findBestCoverSpot`): el peek apunta a la ESQUINA del coche (parachoques), no a un paso lateral ciego: sacan la cabeza, ven y disparan. El timer del peek incluye el trayecto.
+- **Se bajan al parquear** (`dismountOfficersFromCar`): se eliminó el filtro "punto de salida fuera de la cara del jugador" que hacía que los oficiales se quedaran dentro del auto hasta que te alejabas o miraras a otro lado. Ahora se bajan apenas el patrullero estaciona (jugador a pie y cerca).
+- **Prefieren SU patrullero como cobertura**: bonus fuerte (-9.5) por cubrirse detrás de su propio auto; ya no se van a cubrir lejos de su coche detrás de cualquier cosa.
+- **Huyen del fuego** (`burning` en `CoverCarObstacle` + `fleeTimer`): si su cobertura (o cualquier coche a < 7.5 m) está ardiendo y a punto de explotar, abandonan la cobertura y corren lejos; nunca eligen un coche ardiendo como cobertura nueva. Si el patrullero se enciende con ellos dentro, se bajan de emergencia y huyen (antes morían sentados).
+- **Persecución coherente con el auto**:
+  - Nuevos estados `returning_to_car` e `in_car` en `OfficerBehaviorState` (+ campos `hasCar/carX/carZ/carYaw/boardCarRequest/fleeTimer/fleeFromX/fleeFromZ`).
+  - Si te alejas > 44 m (balas ya no llegan) o huyes en vehículo (> 24 m y a > 5.5 m/s), abandonan la cobertura, corren a SU patrullero y se suben; el patrullero reanuda la persecución (`dismounted=false`).
+  - Mientras persiguen en el auto NO se bajan si sigues conduciendo; se bajan cuando están cerca y el jugador ya está a pie (misma condición de siempre, pero ya sin el bug de "esperar a que mires lejos").
+  - Si te alejas andando (~26 m) dejan de cubrirse y salen a dispararte; más lejos, vuelven al auto.
+  - Los refuerzos no usan patrulleros que ya llevan a su oficial dentro; el cupo de oficiales a pie no cuenta a los que van en el auto; los que van dentro no se pueden tirotear (las balas las absorbe el casco) pero mueren si el auto explota.
+- **HUD/minimapa**: los oficiales que van dentro del patrullero ya no duplican el marcador del auto.
+- **Tests** (`policeSquad.test.ts`, +7): LOS bloqueada por coche, peek por la esquina con disparo, huida del fuego, preferencia por SU patrullero / no-cobertura ardiendo, retorno y subida al patrullero por alejamiento, retorno por huida en vehículo, abandono de cobertura a ~26 m.
+- Suite completa: 202 pruebas pasando; `tsc --noEmit` y `npx vite build` sin errores.
+- Pendiente: prueba visual en navegador (PC y móvil) para afinar distancias de decisión (44 m de retorno, 26 m de abandono de cobertura, 7.5 m de radio de fuego).
+
+## Cambio v2.1 — IA policial: los oficiales YA NO abandonan su patrullero (feedback de juego real)
+
+Problema reportado: los policías se quedan a pelear/cubrirse lejos de su auto, siguen al
+sospechoso A PIE por media ciudad, y si el sospechoso se aleja (a pie o en auto) nunca
+vuelven a subirse; además se sentían 100% defensivos (ni intentaban disparar).
+
+Causas raíz encontradas y corregidas:
+
+1. `src/game/policeSquad.ts` — remonte "ida y vuelta":
+   - Antes: solo remontaban a > 44 m del sospechoso y además exigía estar a < 60 m del
+     patrullero (condición que fallaba para siempre tras perseguir a pie un rato).
+   - Ahora: remontan si el sospechoso se ALEJA a pie (dot velocidad·dirección > 0) a
+     > 16 m, si está a > 24 m, si está fuera de alcance (> 34 m) o si huye en vehículo
+     a > 15 m. Corren hasta la puerta por lejos que esté el auto (stateTimer escalado
+     a la distancia, sin tope de 60 m).
+2. `src/game/policeSquad.ts` — correa táctica:
+   - `FOOT_LEASH_FROM_OWN_CAR = 18`: peleando a pie nunca se alejan más de 18 m de su
+     patrullero; cuberturas ajenas (otros coches / cajas) solo si están a ≤ 11 m de SU
+     patrullero (`COVER_LEASH_FROM_OWN_CAR`). Ya no "se van a cubrir a otros" ni se
+     alejan del auto para buscar.
+3. `src/game/policeSquad.ts` — bug de estado pisado:
+   - `!playerSpotted && dist > 36` ya NO sobrescribe `returning_to_car` con
+     `searching` (era la causa de que se pusieran a buscar a pie por el mapa en vez de
+     volver al auto). Solo los oficiales SIN patrullero hacen búsqueda a pie.
+4. `src/game/policeSquad.ts` — agresividad restaurada:
+   - Peek bajo supresión: la puerta para asomarse a disparar exigía
+     `suppressedTimer ≤ 0.15`, imposible bajo fuego dirigido (refresco de 0.8) → nunca
+     disparaban. Ahora `suppressedTimer < 1.05` (responden el fuego mientras les
+     apunten) y solo un impacto directo (> 1.35) los agacha de golpe.
+   - En `returning_to_car` devuelven fuego al sospechoso a < 20 m (disparo en retirada).
+   - Patrulla lateral y retroceso diagonal ahora alternan de lado cada ~3 m caminados
+     (antes derivaban en diagonal hasta el infinito).
+5. `src/game/engine.ts` — el patrullero no deja tirado a su oficial:
+   - `holdAsCover` pasa a calcularse por oficial vivo a pie de ese auto: si el
+     sospechoso arranca en vehículo, el patrullero queda frenado esperando a que su
+     oficial se suba, y recién entonces reanuda la persecución (antes salía manejando
+     solo y el oficial quedaba atrás para siempre).
+   - `dismountOfficersFromCar` otorga `remountGraceTimer = 4.2 s` (histéresis) al
+     bajarse, para que no bailen bajarse/subirse en bucle cuando el sospechoso se
+     mueve cerca del umbral.
+   - `stepPoliceOfficerAI` recibe ahora `playerVx/playerVz` (vector de velocidad del
+     sospechoso) para detectar "se está alejando a pie".
+6. `src/game/policeSquad.test.ts` — 5 tests de regresión nuevos:
+   - Se aleja caminando → vuelve al patrullero, se sube y no se aleja del auto.
+   - Huye en auto a 16 m → remonta de inmediato.
+   - Pierde de vista al sospechoso lejano → vuelve al patrullero (no busca a pie).
+   - Bajo fuego dirigido sostenido → responde el fuego (≥ 3 disparos en 24 s).
+   - Con patrullero propio → jamás se cubre detrás de coches ajenos lejos de su auto.
+
+Verificación: `npx tsx --test src/game/*.test.ts` → 207/207 pasando; `tsc --noEmit`
+limpio; `npm run build` OK.

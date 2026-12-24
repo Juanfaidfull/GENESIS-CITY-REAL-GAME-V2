@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  DEAD_FALL_ANIM_SEC,
   GROUND_BLOOD_CLUSTER_COUNT,
   GROUND_BLOOD_POOL_DEATH_SIZE,
   GROUND_BLOOD_POOL_FADE_SEC,
@@ -13,9 +14,11 @@ import {
   OFFICER_CAR_HIT_BLOOD_PARTICLES,
   OFFICER_EXPLOSION_BLOOD_PARTICLES,
   OFFICER_HIT_BLOOD_PARTICLES,
+  OFFICER_LETHAL_BLOOD_PARTICLES,
   WRECK_FIRE_EMIT_MAX_SEC,
   WRECK_SMOKE_EMIT_MAX_SEC,
   computeBloodPoolCluster,
+  computeFallPitchSign,
   computeGroundBloodPoolOpacity,
   computeGroundBloodPoolScale,
   computeGroundBloodRadius,
@@ -125,10 +128,24 @@ test('blood hit particle bursts remain minimal', () => {
   assert.ok(OFFICER_CAR_HIT_BLOOD_PARTICLES.count <= 3);
 });
 
+test('lethal hit bursts punchier than normal hits and falls follow the bullet direction', () => {
+  // El golpe letal se ve más fuerte que un impacto normal, pero sigue siendo contenido
+  assert.ok(OFFICER_LETHAL_BLOOD_PARTICLES.count > OFFICER_HIT_BLOOD_PARTICLES.count);
+  assert.ok(OFFICER_LETHAL_BLOOD_PARTICLES.count <= 8);
+  assert.ok(OFFICER_LETHAL_BLOOD_PARTICLES.size <= 0.035);
+  // Oficial mirando a +Z (yaw = PI, forward = (-sin, -cos) = (0, 1)):
+  // bala que viaja hacia -Z (de frente): cae de espaldas (supino, signo -1)
+  assert.equal(computeFallPitchSign(Math.PI, 0, -1), -1);
+  // bala que viaja hacia +Z (por la espalda): cae boca abajo (prono, signo +1)
+  assert.equal(computeFallPitchSign(Math.PI, 0, 1), 1);
+  // sin dirección conocida: cualquier signo es válido
+  assert.ok([1, -1].includes(computeFallPitchSign(0, undefined, undefined)));
+});
+
 test('dead officers freeze rig updates once fall animation completes', () => {
   assert.equal(shouldFreezeDeadOfficerRig(0.2), false);
-  assert.equal(shouldFreezeDeadOfficerRig(1.6), false);
-  assert.equal(shouldFreezeDeadOfficerRig(1.65), true);
+  assert.equal(shouldFreezeDeadOfficerRig(DEAD_FALL_ANIM_SEC - 0.05), false);
+  assert.equal(shouldFreezeDeadOfficerRig(DEAD_FALL_ANIM_SEC + 0.05), true);
 });
 
 test('wreck fire and smoke cut off early while charred wrecks persist', () => {

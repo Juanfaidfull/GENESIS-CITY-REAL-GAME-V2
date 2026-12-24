@@ -1234,8 +1234,8 @@ export function createCharacterRig76(opts: {
         if (m) m.visible = false;
       });
 
-      const tFall = clamp((p.deadPose.deadTimer ?? 0.55) / 0.95, 0, 1);
-      const ease = 1 - Math.pow(1 - tFall, 2.35);
+      const tFall = clamp((p.deadPose.deadTimer ?? 0.55) / 0.55, 0, 1);
+      const ease = 1 - Math.pow(1 - tFall, 2.6);
       const bounce =
         tFall > 0.72 ? Math.sin(((tFall - 0.72) / 0.28) * Math.PI) * 0.032 * (1 - tFall) : 0;
       const isSupine = p.deadPose.fallPitch < 0;
